@@ -7,16 +7,46 @@
 //! and each part becomes a copy of the source pixels with that mask, inside its group. The
 //! source layer is left as it was; the whole split is one undo step.
 //!
+//! Split for Retouching (`layer.splitForRetouch`) finds the same parts but stacks them the way a
+//! retouching studio does, flat and without groups, top to bottom: the model (skin, hair,
+//! accessories, everything that is not a garment) with the photo's own pixels on top, so
+//! garment corrections never reach the skin; each garment on its own layer, optionally recoloured
+//! (a lifted grey base under a Linear Burn colour fill); then the whole figure cut out twice
+//! (a copy to retouch, the original under it), so a garment's edge never shows a hole.
+//!
 //! Models are read from `modelDir` or `PHOTOCRAFT_SAM_DIR`: `mobile_sam_image_encoder.onnx`
 //! and `sam_mask_decoder_single.onnx`. Desktop only; the web build reports it as unsupported.
 
-use photocraft_doc::{Document, Layer, LayerContent, LayerId, LayerMask};
+use photocraft_doc::{BlendMode, Color, Document, Fill, Layer, LayerContent, LayerId, LayerMask};
 use serde_json::{Value, json};
 
 use crate::commands::{CommandSpec, layer_param};
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "layer.splitIntoParts";
+const RETOUCH_CMD: &str = "layer.splitForRetouch";
+/// A recoloured garment's grey base is lifted so this share of its pixels (the fabric's
+/// highlights) reach white: under the Linear Burn fill they show the chosen colour exactly, and
+/// every shadow keeps its depth below it.
+const RECOLOR_WHITE_POINT: f64 = 0.97;
+
+/// How the found parts become layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `layer.splitIntoParts`: one masked layer per part, inside its group.
+    Groups,
+    /// `layer.splitForRetouch`: a flat retouching stack (see the module notes).
+    Retouch,
+}
+
+/// A part's place in the retouching stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Its own layer, below the model.
+    Garment,
+    /// Merged into the model layer on top, with the photo's own pixels.
+    Model,
+}
 /// File names inside the model folder.
 pub const ENCODER_FILE: &str = "mobile_sam_image_encoder.onnx";
 pub const DECODER_FILE: &str = "sam_mask_decoder_single.onnx";
@@ -110,6 +140,18 @@ struct PartSpec {
     /// it wins are cut out of the figure and it makes no layer. For wall seen through a gap that
     /// a clothing part's mask spans (between an arm and the body).
     background: bool,
+    /// `"role": "garment" | "model"` (Split for Retouching only). Without it, a part in the
+    /// group "Clothes" is a garment and every other part belongs to the model.
+    role: Option<Role>,
+    /// `"recolor": "#rrggbb"` (Split for Retouching, garments only): the garment becomes a grey
+    /// base under a colour fill, so it takes this colour and keeps its folds.
+    recolor: Option<[f32; 3]>,
+}
+
+impl PartSpec {
+    fn role(&self) -> Role {
+        self.role.unwrap_or(if self.group.as_deref().is_some_and(|g| g.eq_ignore_ascii_case("clothes")) { Role::Garment } else { Role::Model })
+    }
 }
 
 /// A crisp outline for a layer's 8-bit mask: covered where it is at least half covered, then
@@ -216,7 +258,21 @@ fn parse_parts(p: &Value) -> Result<Vec<PartSpec>> {
         let own_zoom = flag("ownZoom")?;
         let hard_edge = flag("hardEdge")?;
         let background = flag("background")?;
-        out.push(PartSpec { name, group, points, rect, own_zoom, hard_edge, background });
+        let role = match part.get("role") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(r)) if r == "garment" => Some(Role::Garment),
+            Some(Value::String(r)) if r == "model" => Some(Role::Model),
+            Some(_) => return Err(bad(format!("parts[{i}].role must be \"garment\" or \"model\""))),
+        };
+        let recolor = match part.get("recolor") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.trim_start_matches('#').len() == 6 => match crate::commands::parse_hex(s) {
+                Some([r, g, b, _]) => Some([r, g, b]),
+                None => return Err(bad(format!("parts[{i}].recolor must be a colour \"#rrggbb\""))),
+            },
+            Some(_) => return Err(bad(format!("parts[{i}].recolor must be a colour \"#rrggbb\""))),
+        };
+        out.push(PartSpec { name, group, points, rect, own_zoom, hard_edge, background, role, recolor });
     }
     Ok(out)
 }
@@ -254,19 +310,44 @@ fn load_model(p: &Value) -> Result<photocraft_ml::SamModel> {
     photocraft_ml::SamModel::from_bytes(enc, dec).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+fn run(s: &mut Session, p: &Value) -> Result<Value> {
+    split(s, p, Layout::Groups)
+}
+
+/// Errors name the command that was run (the parameters are shared).
+fn run_retouch(s: &mut Session, p: &Value) -> Result<Value> {
+    split(s, p, Layout::Retouch).map_err(|e| match e {
+        EngineError::BadParams { msg, .. } => EngineError::BadParams { cmd: RETOUCH_CMD.into(), msg },
+        e => e,
+    })
+}
+
+/// The parts, with the options each layout accepts.
+fn parse_for(p: &Value, layout: Layout) -> Result<Vec<PartSpec>> {
+    let parts = parse_parts(p)?;
+    if layout == Layout::Groups && parts.iter().any(|q| q.role.is_some() || q.recolor.is_some()) {
+        return Err(bad(format!("role and recolor are options of {RETOUCH_CMD}")));
+    }
+    if let Some(q) = parts.iter().find(|q| q.recolor.is_some() && (q.background || q.role() != Role::Garment)) {
+        return Err(bad(format!("{} has a recolor but is not a garment (set \"role\": \"garment\" or put it in the group \"Clothes\")", q.name)));
+    }
+    Ok(parts)
+}
+
 #[cfg(target_arch = "wasm32")]
-fn run(_s: &mut Session, _p: &Value) -> Result<Value> {
+fn split(_s: &mut Session, p: &Value, layout: Layout) -> Result<Value> {
+    parse_for(p, layout)?;
     Err(EngineError::Other("Split into Parts is not available in the web build yet".into()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run(s: &mut Session, p: &Value) -> Result<Value> {
+fn split(s: &mut Session, p: &Value, layout: Layout) -> Result<Value> {
     use photocraft_geom::Rect;
     use photocraft_ml::{Detail, PartMap, PointLabel, Prompt, Rgb};
 
     use crate::smartselect_cmds::with_doc_sampler;
 
-    let parts = parse_parts(p)?;
+    let parts = parse_for(p, layout)?;
     let detail = match p.get("detail") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| bad("detail must be true or false"))?,
@@ -438,12 +519,17 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             // Each part's layer, as the index of the layer's first piece.
             let layer_of: Vec<usize> =
                 parts.iter().enumerate().map(|(i, part)| parts.iter().position(|q| q.name == part.name && q.group == part.group).unwrap_or(i)).collect();
-            if radius > 0 {
-                let rgb: Vec<[u8; 3]> = with_doc_sampler(doc, Some(id), false, |smp, _| smp.rgb_scaled(area, 1))
+            // The photo at full size, 8 bits: for the borders and for a recoloured garment's base.
+            let rgb: Vec<[u8; 3]> = if radius > 0 || parts.iter().any(|q| q.recolor.is_some()) {
+                with_doc_sampler(doc, Some(id), false, |smp, _| smp.rgb_scaled(area, 1))
                     .px
                     .iter()
                     .map(|c| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
-                    .collect();
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if radius > 0 {
                 // Layers made only of small boxed items (jewellery, sandals) were analysed zoomed
                 // already; a chain's few pixels would lose a colour vote against the skin.
                 let long = area.width().max(area.height()) as f32;
@@ -476,6 +562,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let source = doc.layer(id).ok_or(EngineError::NoLayer(id))?;
             let LayerContent::Raster(pixels) = &source.content else { return Err(EngineError::Other("the layer is no longer a pixel layer".into())) };
             let pixels = pixels.clone();
+            if layout == Layout::Retouch {
+                let (made, top) = retouch_stack(doc, id, &parts, &assignment, &pixels, &rgb, area)?;
+                doc.selection = None;
+                *active = Some(top);
+                return Ok((made, filled, edge_added, islands_moved, borders_moved));
+            }
+            drop(rgb);
 
             // Parts that share a name (and group) are pieces of one layer: a drape and its border,
             // a kurta and its hem. The layer takes the first piece's place.
@@ -542,6 +635,166 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// An 8-bit coverage mask over `area` as a layer mask at the document's depth.
+#[cfg(not(target_arch = "wasm32"))]
+fn layer_mask(doc: &Document, area: photocraft_geom::Rect, bytes: &[u8]) -> Result<LayerMask> {
+    let mut surface = photocraft_raster::Surface::from_interleaved(photocraft_color::PixelFormat::GRAY8, area, bytes);
+    surface.prune();
+    crate::commands::mask_at_depth(LayerMask { surface, ..LayerMask::reveal_all() }, doc.depth)
+}
+
+/// A recoloured garment's base: the photo in grey, lifted so the fabric's highlights
+/// ([`RECOLOR_WHITE_POINT`] of its covered pixels) are white, as 8-bit RGBA over the bounds of
+/// `mask`. Under a Linear Burn fill (base + colour − 1) the highlights show the colour itself
+/// and the folds stay as much darker as they are in the photo.
+#[cfg(not(target_arch = "wasm32"))]
+fn recolor_base(mask: &[u8], rgb: &[[u8; 3]], area: photocraft_geom::Rect) -> Option<(photocraft_geom::Rect, Vec<u8>)> {
+    let w = area.width() as usize;
+    if w == 0 || mask.len() != rgb.len() {
+        return None;
+    }
+    let lum = |c: [u8; 3]| (0.299 * f64::from(c[0]) + 0.587 * f64::from(c[1]) + 0.114 * f64::from(c[2])).round() as usize;
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    let mut hist = [0u64; 256];
+    for (i, m) in mask.iter().enumerate().filter(|(_, m)| **m > 0) {
+        let (x, y) = (i % w, i / w);
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+        if *m >= 128 {
+            hist[lum(rgb[i]).min(255)] += 1;
+        }
+    }
+    let total: u64 = hist.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let target = (total as f64 * RECOLOR_WHITE_POINT).ceil() as u64;
+    let mut seen = 0;
+    let white = hist.iter().position(|n| {
+        seen += n;
+        seen >= target
+    })?;
+    let lift = 255 - white.min(255);
+    let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let g = (lum(rgb[y * w + x]) + lift).min(255) as u8;
+            out.extend_from_slice(&[g, g, g, 255]);
+        }
+    }
+    let r = photocraft_geom::Rect::new(area.x0 + x0 as i32, area.y0 + y0 as i32, area.x0 + x1 as i32, area.y0 + y1 as i32);
+    Some((r, out))
+}
+
+/// Split for Retouching's flat stack above the source `id`, top to bottom: the model; each
+/// garment (first listed on top), a recoloured one as its colour fill over its grey base; the
+/// figure's copy; the figure. Returns what was made (top to bottom) and the top layer.
+#[cfg(not(target_arch = "wasm32"))]
+fn retouch_stack(
+    doc: &mut Document,
+    id: LayerId,
+    parts: &[PartSpec],
+    assignment: &photocraft_ml::Assignment,
+    pixels: &photocraft_raster::Surface,
+    rgb: &[[u8; 3]],
+    area: photocraft_geom::Rect,
+) -> Result<(Vec<Value>, LayerId)> {
+    let (w, h) = (area.width() as usize, area.height() as usize);
+    let covered = |bytes: &[u8]| bytes.iter().filter(|b| **b >= 128).count();
+    let mut stack: Vec<Layer> = Vec::new();
+    let mut made: Vec<Value> = Vec::new();
+    let mut figure = vec![0u8; w * h];
+    let mut add_to_figure = |bytes: &[u8]| {
+        for (f, b) in figure.iter_mut().zip(bytes) {
+            *f = (*f).max(*b);
+        }
+    };
+
+    // The model: skin and hair keep the refinement's matte, parts marked hardEdge get a crisp edge.
+    let model: Vec<usize> = parts.iter().enumerate().filter(|(_, q)| !q.background && q.role() == Role::Model).map(|(i, _)| i).collect();
+    let (hard, soft): (Vec<usize>, Vec<usize>) = model.iter().partition(|&&i| parts[i].hard_edge);
+    let mut model_mask = assignment.mask_of(&soft);
+    if !hard.is_empty() {
+        for (m, b) in model_mask.iter_mut().zip(harden_mask(&assignment.mask_of(&hard), w, h)) {
+            *m = (*m).max(b);
+        }
+    }
+    if model_mask.iter().any(|b| *b > 0) {
+        let mut layer = Layer::new("Model", LayerContent::Raster(pixels.clone()));
+        layer.mask = Some(layer_mask(doc, area, &model_mask)?);
+        made.push(json!({ "name": "Model", "role": "model", "layer": layer.id.0, "pixels": covered(&model_mask) }));
+        add_to_figure(&model_mask);
+        stack.push(layer);
+    } else if !model.is_empty() {
+        made.push(json!({ "name": "Model", "role": "model", "layer": null, "pixels": 0 }));
+    }
+
+    // Garments: pieces with one name and group make one layer, in the order first listed.
+    let mut garments: Vec<(&PartSpec, Vec<usize>)> = Vec::new();
+    for (i, part) in parts.iter().enumerate().filter(|(_, q)| !q.background && q.role() == Role::Garment) {
+        match garments.iter_mut().find(|(q, _)| q.name == part.name && q.group == part.group) {
+            Some((_, list)) => list.push(i),
+            None => garments.push((part, vec![i])),
+        }
+    }
+    for (part, list) in garments {
+        let mut bytes = assignment.mask_of(&list);
+        if list.iter().any(|&i| parts[i].hard_edge) {
+            bytes = harden_mask(&bytes, w, h);
+        }
+        if !bytes.iter().any(|b| *b > 0) {
+            made.push(json!({ "name": part.name, "role": "garment", "layer": null, "pixels": 0 }));
+            continue;
+        }
+        add_to_figure(&bytes);
+        let mask = layer_mask(doc, area, &bytes)?;
+        let recolor = list.iter().find_map(|&i| parts[i].recolor);
+        let base = recolor.and_then(|_| recolor_base(&bytes, rgb, area));
+        match (recolor, base) {
+            (Some([r, g, b]), Some((rect, grey))) => {
+                let surface = photocraft_raster::Surface::from_interleaved(photocraft_color::PixelFormat::RGBA8, rect, &grey);
+                let surface = if surface.format() == pixels.format() {
+                    surface
+                } else {
+                    surface.try_convert(pixels.format()).map_err(|e| EngineError::Other(format!("{}: {e}", part.name)))?
+                };
+                let mut fill = Layer::new(format!("{} colour", part.name), LayerContent::Fill(Fill::Solid(Color::rgb(r, g, b).in_mode(doc.mode))));
+                fill.blend = BlendMode::LinearBurn;
+                fill.mask = Some(mask.clone());
+                let mut layer = Layer::new(part.name.clone(), LayerContent::Raster(surface));
+                layer.mask = Some(mask);
+                made.push(json!({ "name": part.name, "role": "garment", "layer": layer.id.0, "fill": fill.id.0, "pixels": covered(&bytes) }));
+                stack.push(fill);
+                stack.push(layer);
+            }
+            _ => {
+                let mut layer = Layer::new(part.name.clone(), LayerContent::Raster(pixels.clone()));
+                layer.mask = Some(mask);
+                made.push(json!({ "name": part.name, "role": "garment", "layer": layer.id.0, "pixels": covered(&bytes) }));
+                stack.push(layer);
+            }
+        }
+    }
+    if stack.is_empty() {
+        return Err(EngineError::Other("no part was found in the image".into()));
+    }
+
+    // The whole figure under the parts: what a garment's edge leaves uncovered shows the photo,
+    // not a hole. The copy is the one to retouch; the original stays under it.
+    let figure_mask = layer_mask(doc, area, &figure)?;
+    for name in ["Cutout copy", "Cutout"] {
+        let mut layer = Layer::new(name, LayerContent::Raster(pixels.clone()));
+        layer.mask = Some(figure_mask.clone());
+        made.push(json!({ "name": name, "role": "figure", "layer": layer.id.0, "pixels": covered(&figure) }));
+        stack.push(layer);
+    }
+
+    let mut top = id;
+    for layer in stack.into_iter().rev() {
+        top = doc.insert_above(Some(top), layer);
+    }
+    Ok((made, top))
+}
+
 /// Split into Parts command spec (no menu item yet: driven by agents and scripts).
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
@@ -552,6 +805,15 @@ pub fn specs() -> Vec<CommandSpec> {
         params: r##"{"layer":id?,"parts":[{"name":str,"group":str?,"points":[[x,y,1|0],…]?,"box":[x,y,w,h]?,"ownZoom":bool?,"hardEdge":bool?,"background":bool?},…] (document pixels; 1 include, 0 exclude; each part needs an include point or a box),"refineEdge":px? (outline refined against the photo over this band; default about 2.5× the analysis's enlargement, 0 = off),"refineBorders":px? (borders between two layers moved onto the photo's colour edge within this band; default refineEdge, 0 = off),"fillGaps":px? (largest enclosed unclaimed hole given to the part around it, and largest stray piece of a part moved to the part around it; default 0.03% of the image, 0 = off),"detail":bool=true (small boxed parts such as jewellery, straps and watches also get a zoomed analysis; overlapping areas merge unless a part sets ownZoom; hardEdge gives a layer a crisp anti-aliased outline instead of a soft matte, for clothing and skin; a background part competes like a part, then what it wins is cut out and it makes no layer, for wall seen between an arm and the body),"modelDir":str? (default PHOTOCRAFT_SAM_DIR: mobile_sam_image_encoder.onnx + sam_mask_decoder_single.onnx)} → {source, parts:[{name,group,layer,pixels}], gapsFilled, edgeAdded, islandsMoved, bordersMoved} (each part becomes a masked copy of the layer inside its group; parts with the same name and group are pieces of one layer; overlapping parts go to the strongest match; one undo step)"##,
         enabled,
         run,
+        journal: true,
+    }, CommandSpec {
+        id: RETOUCH_CMD,
+        label: "Split for Retouching",
+        menu: &[],
+        shortcut: None,
+        params: r##"{the parameters of layer.splitIntoParts, and per part "role":"garment"|"model"? (default: a part in the group "Clothes" is a garment, every other part belongs to the model; put shoes, jewellery and anything else to leave untouched in the model) and "recolor":"#rrggbb"? (garments only)} → {source, parts:[{name,role,layer,fill?,pixels}] (top to bottom), gapsFilled, edgeAdded, islandsMoved, bordersMoved} (a flat retouching stack above the layer, no groups, top to bottom: "Model", the photo's pixels for every model part (skin, hair, accessories) so garment corrections never reach them; each garment as a masked copy, first listed on top, or with recolor a "<name> colour" solid fill in Linear Burn over "<name>", the garment in grey lifted so its highlights are white, which shows the colour with the fabric's folds; "Cutout copy" and "Cutout", the whole figure, under them, so a garment's edge shows the photo instead of a hole; one undo step)"##,
+        enabled,
+        run: run_retouch,
         journal: true,
     }]
 }
@@ -599,7 +861,7 @@ mod tests {
     #[test]
     fn small_boxes_get_merged_zoom_areas_and_large_ones_none() {
         let area = photocraft_geom::Rect::new(0, 0, 3584, 4800);
-        let p = |name: &str, b: [f32; 4]| PartSpec { name: name.into(), group: None, points: vec![], rect: Some(b), own_zoom: false, hard_edge: false, background: false };
+        let p = |name: &str, b: [f32; 4]| PartSpec { name: name.into(), group: None, points: vec![], rect: Some(b), own_zoom: false, hard_edge: false, background: false, role: None, recolor: None };
         let parts = vec![
             p("Earring L", [1660.0, 790.0, 1710.0, 910.0]),
             p("Earring R", [1990.0, 710.0, 2050.0, 860.0]),
@@ -748,5 +1010,115 @@ mod tests {
         // One undo removes the whole split.
         s.execute("edit.undo", json!({})).unwrap();
         assert!(s.active().unwrap().doc.layers.iter().all(|l| l.name != "Shapes"));
+    }
+
+    #[test]
+    fn roles_default_from_the_group_and_recolor_is_for_garments() {
+        let parts = parse_for(
+            &json!({"parts": [
+                {"name": "Kurta", "group": "Clothes", "points": [[1, 1]], "recolor": "#823149"},
+                {"name": "Sandal", "group": "Clothes", "points": [[2, 2]], "role": "model"},
+                {"name": "Hair", "group": "Hair", "points": [[3, 3]]},
+                {"name": "Scarf", "points": [[4, 4]], "role": "garment"}
+            ]}),
+            Layout::Retouch,
+        )
+        .unwrap();
+        let roles: Vec<Role> = parts.iter().map(PartSpec::role).collect();
+        assert_eq!(roles, [Role::Garment, Role::Model, Role::Model, Role::Garment]);
+        assert!(parts[0].recolor.is_some_and(|[r, g, b]| r > g && r > b));
+
+        for bad in [
+            json!({"parts": [{"name": "A", "points": [[1, 1]], "role": "skin"}]}),
+            json!({"parts": [{"name": "A", "points": [[1, 1]], "recolor": "red"}]}),
+            json!({"parts": [{"name": "A", "points": [[1, 1]], "recolor": "#12345"}]}),
+            json!({"parts": [{"name": "A", "group": "Clothes", "points": [[1, 1]], "recolor": [1, 0, 0]}]}),
+            // Only a garment has a colour layer to take a recolour.
+            json!({"parts": [{"name": "Hair", "points": [[1, 1]], "recolor": "#000000"}]}),
+        ] {
+            assert!(parse_for(&bad, Layout::Retouch).is_err(), "{bad}");
+        }
+        // Split into Parts makes no retouching stack: it refuses the options instead of ignoring them.
+        assert!(parse_for(&json!({"parts": [{"name": "A", "points": [[1, 1]], "role": "model"}]}), Layout::Groups).is_err());
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width": 64, "height": 48})).unwrap();
+        let r = s.execute(RETOUCH_CMD, json!({"parts": [{"name": "A", "points": [[1, 1]], "role": "skin"}]}));
+        assert!(matches!(r, Err(EngineError::BadParams { ref cmd, .. }) if cmd == RETOUCH_CMD), "{r:?}");
+    }
+
+    /// The grey base keeps the photo's shading under a lift that makes the fabric's highlights
+    /// white, so Linear Burn shows the chosen colour there and darker folds stay darker.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recolour_base_whitens_the_highlights_and_keeps_the_folds() {
+        let area = photocraft_geom::Rect::new(10, 20, 14, 22);
+        // 4 × 2: a dark fold, mid tones, a highlight, and one uncovered pixel outside the garment.
+        let rgb = [[40, 40, 40], [100, 100, 100], [120, 120, 120], [0, 0, 0], [60, 60, 60], [100, 100, 100], [120, 120, 120], [0, 0, 0]];
+        let mask = [255, 255, 255, 0, 255, 255, 255, 0];
+        let (rect, px) = recolor_base(&mask, &rgb, area).expect("a base");
+        assert_eq!(rect, photocraft_geom::Rect::new(10, 20, 13, 22), "the garment's bounds");
+        let grey: Vec<u8> = px.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(grey[2], 255, "the highlight is white");
+        assert!(grey[0] < grey[3] && grey[3] < grey[1] && grey[1] < grey[2], "folds keep their order: {grey:?}");
+        assert_eq!(i32::from(grey[1]) - i32::from(grey[0]), 60, "and their depth");
+        assert!(px.chunks(4).all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255), "grey and opaque");
+        assert!(recolor_base(&[0; 8], &rgb, area).is_none(), "nothing covered, nothing made");
+    }
+
+    /// End to end with the real model when `PHOTOCRAFT_SAM_DIR` is set (skipped otherwise): the
+    /// retouching stack is flat, the model on top, the recoloured garment's fill over its base,
+    /// the figure under them, and one undo removes it all.
+    #[test]
+    fn splits_for_retouching_into_a_flat_stack() {
+        if std::env::var_os("PHOTOCRAFT_SAM_DIR").is_none() {
+            return;
+        }
+        let mut s = crate::session();
+        s.execute("file.new", json!({"width": 256, "height": 256})).unwrap();
+        s.edit("paint", |doc, _| {
+            let bg = doc.layers[0].surface_mut().unwrap();
+            let n = bg.channels();
+            let mut data = Vec::new();
+            for y in 0..256 {
+                for x in 0..256 {
+                    let c = if (64..192).contains(&x) && (64..192).contains(&y) {
+                        if y < 96 { [0.9, 0.8, 0.6] } else { [0.9, 0.1, 0.1] }
+                    } else {
+                        [0.1, 0.3, 0.9]
+                    };
+                    data.extend_from_slice(&c[..n.min(3)]);
+                    if n == 4 {
+                        data.push(1.0);
+                    }
+                }
+            }
+            bg.write_region(photocraft_geom::Rect::new(0, 0, 256, 256), &data);
+            Ok(())
+        })
+        .unwrap();
+        let before = s.active().unwrap().doc.layers.len();
+        let r = s
+            .execute(
+                RETOUCH_CMD,
+                json!({"parts": [
+                    {"name": "Face", "group": "Body Parts", "box": [64, 64, 128, 32]},
+                    {"name": "Dress", "group": "Clothes", "points": [[128, 150], [128, 80, 0]], "recolor": "#00a000"}
+                ]}),
+            )
+            .unwrap();
+        let names: Vec<&str> = r["parts"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Model", "Dress", "Cutout copy", "Cutout"]);
+        let doc = &s.active().unwrap().doc;
+        let top_down: Vec<&Layer> = doc.layers.iter().rev().collect();
+        let order: Vec<&str> = top_down.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(order[..5], ["Model", "Dress colour", "Dress", "Cutout copy", "Cutout"], "{order:?}");
+        assert!(top_down.iter().all(|l| l.children().is_none()), "no groups");
+        assert_eq!(top_down[1].blend, BlendMode::LinearBurn);
+        assert!(matches!(top_down[1].content, LayerContent::Fill(Fill::Solid(_))));
+        assert!(top_down[..5].iter().all(|l| l.mask.is_some()));
+        let px = |i: usize| r["parts"][i]["pixels"].as_u64().unwrap();
+        assert!(px(2) > px(0).max(px(1)), "the figure holds more than any one part");
+        s.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(s.active().unwrap().doc.layers.len(), before);
     }
 }

@@ -296,6 +296,7 @@ select.refineEdge
 select.focusArea
 layer.removeBackground
 layer.splitIntoParts
+layer.splitForRetouch
 paint.setSymmetry
 paint.symmetryFromPath
 paint.symmetryDisable
